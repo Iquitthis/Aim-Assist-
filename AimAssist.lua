@@ -15,11 +15,15 @@ local userInputService = game:GetService("UserInputService")
 local httpService = game:GetService("HttpService")
 local statsService = game:GetService("Stats")
 local coreGui = game:GetService("CoreGui")
+local tweenService = game:GetService("TweenService")
 
 -- Constants.
 local SCAN_INTERVAL = 1 / 30
 local SWITCH_MARGIN = 0.7
 local PING_INTERVAL = 1
+local FIRE_COOLDOWN = 0.09
+local PANIC_KEY = Enum.KeyCode.End
+local PROFILE_FOLDER = "AimAssistProfiles"
 local TOGGLE_GUI_KEY = Enum.KeyCode.RightShift
 local CONFIG_PATH = "AimAssist.json"
 
@@ -29,9 +33,13 @@ local Maid = {}
 Maid.__index = Maid
 local Config = {}
 local Fov = {}
-local Camera = {}
+local Camera = { seed = math.random() * 100, lastPlayer = nil, lockedSince = 0, rampTime = 0.15 }
 local Targeting = { lock = nil, scannedAt = 0 }
-local Input = { active = false, down = false }
+local Input = { active = false, down = false, movedAt = 0, speed = 0, trigger = false }
+local Trigger = { seenAt = nil, delay = 0, firedAt = 0 }
+local Notify = { lastText = nil, lastAt = 0, order = 0 }
+local Hud = {}
+local Profiles = {}
 local Gui = { refreshers = {}, dragging = nil, capture = nil }
 
 -- State.
@@ -61,6 +69,18 @@ local DEFAULTS = {
 	showFov = true,
 	smoothness = 60,
 	prediction = 0,
+	legit = true,
+	strength = 55,
+	trigger = false,
+	triggerKey = "T",
+	triggerMode = "Hold",
+	triggerDelay = 60,
+	triggerFilter = "Everyone",
+	triggerList = "",
+	knifeKey = "E",
+	hud = false,
+	toasts = true,
+	autoProfile = false,
 	part = "Head",
 	priority = "Cursor",
 	teamCheck = true,
@@ -73,10 +93,14 @@ local RANGES = {
 	fov = { 20, 500 },
 	smoothness = { 0, 95 },
 	prediction = { 0, 300 },
+	strength = { 0, 100 },
+	triggerDelay = { 0, 300 },
 }
 
 local OPTIONS = {
 	mode = { "Hold", "Toggle" },
+	triggerMode = { "Hold", "Toggle", "Always" },
+	triggerFilter = { "Everyone", "Whitelist", "MM2 auto" },
 	part = { "Head", "Torso", "HumanoidRootPart" },
 	priority = { "Cursor", "Distance", "Health" },
 }
@@ -123,20 +147,23 @@ end
 
 -- Config.
 
----Load saved settings over the defaults.
-function Config.load()
-	if not (isfile and readfile) then
-		return
+---Read a settings file and keep only the valid values, clamped into their ranges.
+---@param path string
+---@return table?
+function Config.read(path)
+	if not (isfile and readfile and isfile(path)) then
+		return nil
 	end
 
 	local ok, decoded = pcall(function()
-		return httpService:JSONDecode(readfile(CONFIG_PATH))
+		return httpService:JSONDecode(readfile(path))
 	end)
 
 	if not ok or type(decoded) ~= "table" then
-		return
+		return nil
 	end
 
+	local clean = {}
 	for name, default in pairs(DEFAULTS) do
 		local value = decoded[name]
 		if type(value) == type(default) then
@@ -146,8 +173,22 @@ function Config.load()
 				value = default
 			end
 
-			Settings[name] = value
+			clean[name] = value
 		end
+	end
+
+	return clean
+end
+
+---Load saved settings over the defaults.
+function Config.load()
+	local saved = Config.read(CONFIG_PATH)
+	if not saved then
+		return
+	end
+
+	for name, value in pairs(saved) do
+		Settings[name] = value
 	end
 end
 
@@ -200,17 +241,80 @@ end
 
 -- Camera.
 
+---How far into its ease-in a lock is, 0 to 1. Each fresh lock takes a slightly different time to build up, like a
+---person finding the target.
+---@param player Player
+---@param now number
+---@return number
+function Camera.ramp(player, now)
+	if player ~= Camera.lastPlayer then
+		Camera.lastPlayer = player
+		Camera.lockedSince = now
+		Camera.rampTime = 0.05 + math.random() * 0.06
+	end
+
+	return math.clamp((now - Camera.lockedSince) / Camera.rampTime, 0, 1)
+end
+
 ---Turn the camera toward a point. The position is never moved, only the rotation, and the step is frame rate independent.
+---With legit mode on this is a strong but human-shaped assist: it bends the player's own movement toward the target
+---and keeps them on it while tracking, the aim point drifts a hair inside the part instead of sitting on one exact spot, the
+---pull builds up briefly on each new lock, eases out right at the target, and the turn speed is capped so it never snaps.
 ---@param dt number
 ---@param point Vector3
-function Camera.step(dt, point)
+---@param part BasePart
+---@param player Player
+---@param now number
+function Camera.step(dt, point, part, player, now)
 	local camera = workspace.CurrentCamera
 	if not camera then
 		return
 	end
 
+	if not Settings.legit then
+		local alpha = 1 - (Settings.smoothness / 100) ^ (dt * 60)
+		camera.CFrame = camera.CFrame:Lerp(CFrame.lookAt(camera.CFrame.Position, point), math.clamp(alpha, 0, 1))
+		return
+	end
+
+	local seed = Camera.seed
+	local size = part.Size
+	point += Vector3.new(
+		math.noise(now * 1.3, seed, 0) * size.X,
+		math.noise(now * 1.1, seed, 7) * size.Y,
+		math.noise(now * 0.9, seed, 13) * size.Z
+	) * 0.12
+
 	local goal = CFrame.lookAt(camera.CFrame.Position, point)
-	local alpha = 1 - (Settings.smoothness / 100) ^ (dt * 60)
+	local angle = math.acos(math.clamp(camera.CFrame.LookVector:Dot(goal.LookVector), -1, 1))
+	if angle < 1e-4 then
+		return
+	end
+
+	-- The assist works while the player moves, and keeps following once they are close to the target.
+	local moving = now - Input.movedAt < 0.3
+	local tracking = angle < math.rad(3)
+	if not moving and not tracking then
+		return
+	end
+
+	local strength = Settings.strength / 100
+	local rate = 0.32 * strength ^ 1.3
+	local alpha = 1 - (1 - rate) ^ (dt * 60)
+	if moving then
+		alpha = alpha * math.clamp(0.5 + Input.speed / 30, 0.5, 1)
+	else
+		alpha = alpha * 0.85
+	end
+
+	-- Ease in on a new lock and ease out only right at the target, so it stays on it.
+	alpha = alpha * Camera.ramp(player, now)
+	alpha = alpha * math.clamp(angle / math.rad(0.6), 0.75, 1)
+
+	-- No turn faster than a quick human flick.
+	local maxStep = math.rad(500 + 900 * strength) * dt
+	alpha = math.min(alpha, maxStep / angle)
+
 	camera.CFrame = camera.CFrame:Lerp(goal, math.clamp(alpha, 0, 1))
 end
 
@@ -260,11 +364,13 @@ function Targeting.visible(camera, part, character)
 end
 
 ---Judge one player: alive, on the other team if checked, on screen, inside the FOV and in sight if checked.
+---A target that is already locked skips the screen and FOV checks, so the lock holds when it leaves the circle.
 ---@param player Player
 ---@param origin Vector2
 ---@param camera Camera
+---@param keep boolean?
 ---@return table?
-function Targeting.evaluate(player, origin, camera)
+function Targeting.evaluate(player, origin, camera, keep)
 	if player == localPlayer then
 		return nil
 	end
@@ -285,12 +391,12 @@ function Targeting.evaluate(player, origin, camera)
 	end
 
 	local screen, onScreen = camera:WorldToViewportPoint(part.Position)
-	if not onScreen then
+	if not onScreen and not keep then
 		return nil
 	end
 
 	local screenDistance = (Vector2.new(screen.X, screen.Y) - origin).Magnitude
-	if screenDistance > Settings.fov then
+	if screenDistance > Settings.fov and not keep then
 		return nil
 	end
 
@@ -346,7 +452,7 @@ end
 ---@param camera Camera
 ---@return table?
 function Targeting.update(now, origin, camera)
-	local locked = Targeting.lock and Targeting.evaluate(Targeting.lock, origin, camera)
+	local locked = Targeting.lock and Targeting.evaluate(Targeting.lock, origin, camera, true)
 	if locked and not Settings.switchCloser then
 		return locked
 	end
@@ -388,6 +494,11 @@ function Input.began(input, processed)
 		return
 	end
 
+	if input.KeyCode == PANIC_KEY then
+		AimAssist.detach()
+		return
+	end
+
 	if processed then
 		return
 	end
@@ -400,10 +511,31 @@ function Input.began(input, processed)
 	if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode.Name == Settings.key then
 		if Settings.mode == "Toggle" then
 			Input.active = not Input.active
+			Notify.show(Input.active and "Aim assist on" or "Aim assist off")
 		else
 			Input.active = true
 		end
 	end
+
+	if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode.Name == Settings.triggerKey then
+		if Settings.triggerMode == "Toggle" then
+			Input.trigger = not Input.trigger
+			Notify.show(Input.trigger and "Triggerbot on" or "Triggerbot off")
+		else
+			Input.trigger = true
+		end
+	end
+end
+
+---Remember when and how fast the player moves their own aim, so legit mode only assists while they do.
+---@param input InputObject
+function Input.changed(input)
+	if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then
+		return
+	end
+
+	Input.movedAt = os.clock()
+	Input.speed = Input.speed * 0.5 + input.Delta.Magnitude * 0.5
 end
 
 ---A key or touch ended.
@@ -415,6 +547,10 @@ function Input.ended(input)
 
 	if Settings.mode == "Hold" and input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode.Name == Settings.key then
 		Input.active = false
+	end
+
+	if Settings.triggerMode == "Hold" and input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode.Name == Settings.triggerKey then
+		Input.trigger = false
 	end
 end
 
@@ -489,6 +625,11 @@ function Gui.set(key, value)
 
 	if key == "mode" then
 		Input.active = false
+	end
+
+	if key == "trigger" or key == "triggerMode" then
+		Input.trigger = false
+		Trigger.seenAt = nil
 	end
 
 	if key == "touchButton" and Gui.button then
@@ -756,6 +897,92 @@ function Gui.keybind(body, title, key)
 	end))
 end
 
+---A text box that remembers what was typed.
+---@param body Frame
+---@param placeholder string
+function Gui.textbox(body, placeholder)
+	local line = row(body, 34)
+	local box = create("TextBox", {
+		Position = UDim2.fromOffset(14, 5),
+		Size = UDim2.new(1, -28, 0, 24),
+		BackgroundColor3 = COLORS.field,
+		BorderSizePixel = 0,
+		Text = "",
+		PlaceholderText = placeholder,
+		PlaceholderColor3 = COLORS.dim,
+		TextColor3 = COLORS.text,
+		Font = Enum.Font.Gotham,
+		TextSize = 12,
+		ClearTextOnFocus = false,
+	}, line)
+	corner(box, 6)
+
+	lycorisMaid:add(box:GetPropertyChangedSignal("Text"):Connect(function()
+		Gui.profileName = box.Text
+	end))
+end
+
+---A text box bound to a text setting.
+---@param body Frame
+---@param placeholder string
+---@param key string
+function Gui.input(body, placeholder, key)
+	local line = row(body, 34)
+	local box = create("TextBox", {
+		Position = UDim2.fromOffset(14, 5),
+		Size = UDim2.new(1, -28, 0, 24),
+		BackgroundColor3 = COLORS.field,
+		BorderSizePixel = 0,
+		Text = Settings[key],
+		PlaceholderText = placeholder,
+		PlaceholderColor3 = COLORS.dim,
+		TextColor3 = COLORS.text,
+		Font = Enum.Font.Gotham,
+		TextSize = 12,
+		ClearTextOnFocus = false,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, line)
+	corner(box, 6)
+
+	Gui.bindRefresh(key, function()
+		box.Text = Settings[key]
+	end)
+
+	lycorisMaid:add(box.FocusLost:Connect(function()
+		Gui.set(key, box.Text)
+	end))
+end
+
+---A row of small buttons.
+---@param body Frame
+---@param actions table
+function Gui.actions(body, actions)
+	local line = row(body, 34)
+	create("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal,
+		HorizontalAlignment = Enum.HorizontalAlignment.Center,
+		VerticalAlignment = Enum.VerticalAlignment.Center,
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		Padding = UDim.new(0, 6),
+	}, line)
+
+	for index, action in ipairs(actions) do
+		local button = create("TextButton", {
+			Size = UDim2.fromOffset(92, 24),
+			BackgroundColor3 = COLORS.field,
+			BorderSizePixel = 0,
+			Text = action[1],
+			TextColor3 = COLORS.text,
+			Font = Enum.Font.Gotham,
+			TextSize = 12,
+			AutoButtonColor = false,
+			LayoutOrder = index,
+		}, line)
+		corner(button, 6)
+		lycorisMaid:add(button.MouseButton1Click:Connect(action[2]))
+	end
+end
+
 ---Show or hide the window.
 ---@param open boolean
 function Gui.setOpen(open)
@@ -834,6 +1061,8 @@ function Gui.build()
 	local aiming = Gui.card(page, "Aiming")
 	Gui.slider(aiming, "Smoothness", "smoothness", "%")
 	Gui.slider(aiming, "Prediction", "prediction", " ms")
+	Gui.toggle(aiming, "Legit mode", "legit")
+	Gui.slider(aiming, "Assist accuracy", "strength", "%")
 	Gui.dropdown(aiming, "Target part", "part")
 
 	local targeting = Gui.card(page, "Targeting")
@@ -843,6 +1072,51 @@ function Gui.build()
 	Gui.toggle(targeting, "Team check", "teamCheck")
 	Gui.toggle(targeting, "Wall check", "wallCheck")
 	Gui.toggle(targeting, "Switch to closer target", "switchCloser")
+
+	local triggerCard = Gui.card(page, "Triggerbot")
+	Gui.toggle(triggerCard, "Triggerbot", "trigger")
+	Gui.keybind(triggerCard, "Trigger key", "triggerKey")
+	Gui.dropdown(triggerCard, "Mode", "triggerMode")
+	Gui.slider(triggerCard, "Reaction delay", "triggerDelay", " ms")
+	Gui.dropdown(triggerCard, "Shoots", "triggerFilter")
+	Gui.input(triggerCard, "Whitelist: names separated by commas", "triggerList")
+	Gui.actions(triggerCard, {
+		{ "Add locked", function()
+			local target = Targeting.lock
+			if not target then
+				return Notify.show("Lock a player first")
+			end
+
+			local list = Settings.triggerList
+			Gui.set("triggerList", list == "" and target.Name or (list .. ", " .. target.Name))
+			Notify.show("Whitelisted " .. target.Name)
+		end },
+		{ "Clear list", function()
+			Gui.set("triggerList", "")
+		end },
+	})
+	Gui.keybind(triggerCard, "Knife throw key", "knifeKey")
+
+	local misc = Gui.card(page, "Misc")
+	Gui.toggle(misc, "Debug HUD", "hud")
+	Gui.toggle(misc, "Notifications", "toasts")
+	Gui.toggle(misc, "Auto-load game profile", "autoProfile")
+	label(row(misc, 24), { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -28, 1, 0), Text = "Menu: RightShift   Panic detach: End", TextColor3 = COLORS.dim, TextSize = 11 })
+
+	local profiles = Gui.card(page, "Profiles")
+	Gui.textbox(profiles, "Profile name")
+	Gui.actions(profiles, {
+		{ "Save", function()
+			Profiles.save(Gui.profileName)
+		end },
+		{ "Load", function()
+			Profiles.load(Gui.profileName)
+		end },
+		{ "Save for game", function()
+			Profiles.save(tostring(game.PlaceId))
+		end },
+	})
+	Gui.profileHint = label(row(profiles, 24), { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -28, 1, 0), Text = "", TextColor3 = COLORS.dim, TextSize = 11, TextTruncate = Enum.TextTruncate.AtEnd })
 
 	-- The small button that brings the window back.
 	Gui.opener = create("TextButton", {
@@ -898,12 +1172,343 @@ function Gui.build()
 		end
 	end))
 
+	-- Toasts stack in the bottom right corner.
+	Gui.toasts = create("Frame", {
+		AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.new(1, -16, 1, -16),
+		Size = UDim2.fromOffset(230, 300),
+		BackgroundTransparency = 1,
+	}, screen)
+	create("UIListLayout", {
+		HorizontalAlignment = Enum.HorizontalAlignment.Right,
+		VerticalAlignment = Enum.VerticalAlignment.Bottom,
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		Padding = UDim.new(0, 6),
+	}, Gui.toasts)
+
 	-- Dragging follows the pointer wherever it goes.
 	lycorisMaid:add(userInputService.InputChanged:Connect(function(input)
 		if Gui.dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
 			Gui.dragging(input.Position)
 		end
 	end))
+end
+
+-- Notify.
+
+---Show a short message in the corner. The same message is not repeated within a second.
+---@param message string
+function Notify.show(message)
+	if not Settings.toasts or not Gui.toasts then
+		return
+	end
+
+	local now = os.clock()
+	if Notify.lastText == message and now - Notify.lastAt < 1 then
+		return
+	end
+
+	Notify.lastText, Notify.lastAt = message, now
+	Notify.order = Notify.order + 1
+
+	local toast = create("Frame", { Size = UDim2.fromOffset(220, 30), BackgroundColor3 = COLORS.card, BorderSizePixel = 0, LayoutOrder = Notify.order }, Gui.toasts)
+	corner(toast, 8)
+	local stroke = create("UIStroke", { Color = COLORS.accent, Thickness = 1 }, toast)
+	local text = label(toast, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -24, 1, 0), Text = message, TextSize = 12 })
+
+	task.delay(2.2, function()
+		pcall(function()
+			local info = TweenInfo.new(0.3)
+			tweenService:Create(toast, info, { BackgroundTransparency = 1 }):Play()
+			tweenService:Create(stroke, info, { Transparency = 1 }):Play()
+			tweenService:Create(text, info, { TextTransparency = 1 }):Play()
+			task.wait(0.35)
+			toast:Destroy()
+		end)
+	end)
+end
+
+-- Trigger.
+
+---Whether the triggerbot is on and its key is in effect.
+---@return boolean
+function Trigger.isActive()
+	if not Settings.trigger then
+		return false
+	end
+
+	return Settings.triggerMode == "Always" or Input.trigger
+end
+
+---The enemy under the crosshair, if any.
+---@param origin Vector2
+---@param camera Camera
+---@return Player?
+function Trigger.target(origin, camera)
+	local ray = camera:ViewportPointToRay(origin.X, origin.Y)
+	Trigger.params = Trigger.params or RaycastParams.new()
+	Trigger.params.FilterType = Enum.RaycastFilterType.Exclude
+	Trigger.params.FilterDescendantsInstances = { localPlayer.Character }
+
+	local result = workspace:Raycast(ray.Origin, ray.Direction * 1000, Trigger.params)
+	local model = result and result.Instance:FindFirstAncestorOfClass("Model")
+	local player = model and playersService:GetPlayerFromCharacter(model)
+	if not player or player == localPlayer then
+		return nil
+	end
+
+	local humanoid = model:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then
+		return nil
+	end
+
+	if Settings.teamCheck and localPlayer.Team and player.Team == localPlayer.Team then
+		return nil
+	end
+
+	return player
+end
+
+---The names on the whitelist, as a lowercase set. Rebuilt only when the text changes.
+---@return table
+function Trigger.names()
+	if Trigger.listSource ~= Settings.triggerList then
+		Trigger.listSource = Settings.triggerList
+		Trigger.set = {}
+		for name in Settings.triggerList:gmatch("[^,%s]+") do
+			Trigger.set[name:lower()] = true
+		end
+	end
+
+	return Trigger.set
+end
+
+---Whether a player is on the whitelist, by username or display name.
+---@param player Player
+---@return boolean
+function Trigger.listed(player)
+	local set = Trigger.names()
+	return set[player.Name:lower()] == true or set[player.DisplayName:lower()] == true
+end
+
+---Whether a player carries a tool, held or in the backpack.
+---@param player Player
+---@param name string
+---@return boolean
+function Trigger.carries(player, name)
+	local character = player.Character
+	local backpack = player:FindFirstChildOfClass("Backpack")
+	return (character and character:FindFirstChild(name) ~= nil) or (backpack and backpack:FindFirstChild(name) ~= nil) or false
+end
+
+---What the triggerbot does to the player under the crosshair: "click", "knife", or nil to leave them alone.
+---MM2 auto reads the roles: with the gun out it only shoots a player carrying a knife or a second gun (a duel opponent),
+---with the knife out it throws.
+---@param player Player
+---@return string?
+function Trigger.decide(player)
+	local filter = Settings.triggerFilter
+	if filter == "Whitelist" then
+		return Trigger.listed(player) and "click" or nil
+	end
+
+	if filter == "MM2 auto" then
+		local character = localPlayer.Character
+		if character and character:FindFirstChild("Knife") then
+			return "knife"
+		end
+
+		-- Only a murderer carries a knife in a round, and only a duel opponent carries a second gun.
+		if character and character:FindFirstChild("Gun") and (Trigger.carries(player, "Knife") or Trigger.carries(player, "Gun")) then
+			return "click"
+		end
+
+		return nil
+	end
+
+	return "click"
+end
+
+---Press the knife key once. Executors differ on what the key functions take, so a few forms are tried.
+function Trigger.throw()
+	local code = Enum.KeyCode[Settings.knifeKey]
+	local vk = #Settings.knifeKey == 1 and string.byte(Settings.knifeKey:upper()) or nil
+	for _, tap in ipairs({ keytap, keyclick }) do
+		if tap and (pcall(tap, code) or (vk and pcall(tap, vk))) then
+			return
+		end
+	end
+
+	if keypress and keyrelease then
+		local ok = pcall(keypress, code)
+		if not ok and vk then
+			keypress(vk)
+		end
+
+		task.delay(0.03, function()
+			if not pcall(keyrelease, code) and vk then
+				pcall(keyrelease, vk)
+			end
+		end)
+	end
+end
+
+---Click once the crosshair has stayed on an enemy for the reaction delay.
+---@param now number
+---@param origin Vector2
+---@param camera Camera
+function Trigger.update(now, origin, camera)
+	if not Trigger.isActive() or (Gui.window and Gui.window.Visible) then
+		Trigger.seenAt = nil
+		return
+	end
+
+	local player = Trigger.target(origin, camera)
+	local action = player and Trigger.decide(player)
+	if not action then
+		Trigger.seenAt = nil
+		return
+	end
+
+	if not Trigger.seenAt then
+		Trigger.seenAt = now
+		Trigger.delay = Settings.triggerDelay / 1000 * (0.8 + math.random() * 0.4)
+	end
+
+	if now - Trigger.seenAt < Trigger.delay or now - Trigger.firedAt < FIRE_COOLDOWN then
+		return
+	end
+
+	Trigger.firedAt = now
+	if action == "knife" then
+		Trigger.throw()
+	elseif mouse1click then
+		mouse1click()
+	end
+end
+
+-- Hud.
+
+---Create the line of text that shows what the script is doing.
+function Hud.init()
+	local text = Drawing.new("Text")
+	text.Size = 14
+	text.Outline = true
+	text.Color = COLORS.text
+	text.Transparency = 1
+	text.Position = Vector2.new(14, 100)
+	text.Visible = false
+	Hud.text = lycorisMaid:add(text)
+end
+
+---Show the lock, its distance and health, the ping and the main settings.
+---@param info table?
+function Hud.update(info)
+	local text = Hud.text
+	text.Visible = Settings.hud
+	if not Settings.hud then
+		return
+	end
+
+	local target = info and string.format("%s  %d studs  %d hp", info.player.Name, info.studs, info.health) or "none"
+	text.Text = string.format(
+		"Target: %s  |  Ping: %d ms  |  Assist: %s %d%%  |  Trigger: %s",
+		target,
+		pingHalf * 2000,
+		Settings.legit and "legit" or "full",
+		Settings.strength,
+		Trigger.isActive() and "on" or "off"
+	)
+end
+
+-- Profiles.
+
+---The file a profile is saved in.
+---@param name string
+---@return string
+function Profiles.path(name)
+	return PROFILE_FOLDER .. "/" .. name .. ".json"
+end
+
+---Keep only letters, digits, dashes and underscores.
+---@param name string?
+---@return string
+function Profiles.clean(name)
+	return (tostring(name or ""):gsub("[^%w_%-]", ""))
+end
+
+---The names of every saved profile.
+---@return table
+function Profiles.names()
+	local names = {}
+	if not (listfiles and isfolder and isfolder(PROFILE_FOLDER)) then
+		return names
+	end
+
+	local ok, files = pcall(listfiles, PROFILE_FOLDER)
+	if not ok then
+		return names
+	end
+
+	for _, file in ipairs(files) do
+		local name = file:match("([^/\\]+)%.json$")
+		if name then
+			table.insert(names, name)
+		end
+	end
+
+	return names
+end
+
+---Redraw the list of saved profiles.
+function Profiles.refresh()
+	if not Gui.profileHint then
+		return
+	end
+
+	local names = Profiles.names()
+	Gui.profileHint.Text = #names > 0 and ("Saved: " .. table.concat(names, ", ")) or "No saved profiles"
+end
+
+---Save the current settings under a name.
+---@param name string?
+function Profiles.save(name)
+	name = Profiles.clean(name)
+	if name == "" then
+		return Notify.show("Type a profile name first")
+	end
+
+	if not writefile then
+		return Notify.show("Saving is not supported here")
+	end
+
+	if makefolder and isfolder and not isfolder(PROFILE_FOLDER) then
+		pcall(makefolder, PROFILE_FOLDER)
+	end
+
+	local ok = pcall(function()
+		writefile(Profiles.path(name), httpService:JSONEncode(Settings))
+	end)
+
+	Notify.show(ok and ("Saved profile " .. name) or "Could not save profile")
+	Profiles.refresh()
+end
+
+---Apply a saved profile to the live settings and the menu.
+---@param name string?
+function Profiles.load(name)
+	name = Profiles.clean(name)
+	local data = name ~= "" and Config.read(Profiles.path(name))
+	if not data then
+		return Notify.show("No profile named " .. name)
+	end
+
+	data.autoProfile = nil
+	for key, value in pairs(data) do
+		Gui.set(key, value)
+	end
+
+	Notify.show("Loaded profile " .. name)
 end
 
 -- Main.
@@ -928,16 +1533,29 @@ local function onRenderStep(dt)
 
 	local origin = Camera.origin()
 	Fov.update(origin)
+	Trigger.update(now, origin, camera)
 
-	if not Input.isActive() then
+	local info
+	if Input.isActive() then
+		info = Targeting.update(now, origin, camera)
+	else
 		Targeting.release()
+	end
+
+	Hud.update(info)
+
+	if not info then
+		Camera.lastPlayer = nil
+		Targeting.announced = nil
 		return
 	end
 
-	local info = Targeting.update(now, origin, camera)
-	if info then
-		Camera.step(dt, Camera.predict(info.part))
+	if info.player ~= Targeting.announced then
+		Targeting.announced = info.player
+		Notify.show("Locked: " .. info.player.Name)
 	end
+
+	Camera.step(dt, Camera.predict(info.part), info.part, info.player, now)
 end
 
 ---Stop everything and clean up.
@@ -953,11 +1571,24 @@ end
 local function initializeScript()
 	lycorisMaid = Maid.new()
 	Config.load()
+	if Settings.autoProfile then
+		local data = Config.read(Profiles.path(tostring(game.PlaceId)))
+		if data then
+			data.autoProfile = nil
+			for name, value in pairs(data) do
+				Settings[name] = value
+			end
+		end
+	end
+
 	Fov.init()
+	Hud.init()
 	Gui.build()
+	Profiles.refresh()
 
 	lycorisMaid:add(userInputService.InputBegan:Connect(Input.began))
 	lycorisMaid:add(userInputService.InputEnded:Connect(Input.ended))
+	lycorisMaid:add(userInputService.InputChanged:Connect(Input.changed))
 
 	runService:BindToRenderStep("AimAssist", Enum.RenderPriority.Camera.Value + 1, onRenderStep)
 	lycorisMaid:add(function()
