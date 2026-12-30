@@ -22,6 +22,7 @@ local SCAN_INTERVAL = 1 / 30
 local SWITCH_MARGIN = 0.7
 local PING_INTERVAL = 1
 local FIRE_COOLDOWN = 0.09
+local LOCK_GRACE = 0.75
 local PANIC_KEY = Enum.KeyCode.End
 local PROFILE_FOLDER = "AimAssistProfiles"
 local TOGGLE_GUI_KEY = Enum.KeyCode.RightShift
@@ -35,7 +36,7 @@ local Config = {}
 local Fov = {}
 local Camera = { seed = math.random() * 100, lastPlayer = nil, lockedSince = 0, rampTime = 0.15, losAt = 0, los = true }
 local Targeting = { lock = nil, scannedAt = 0 }
-local Input = { active = false, down = false, movedAt = 0, speed = 0, trigger = false }
+local Input = { active = false, down = false, movedAt = 0, speed = 0, trigger = false, pending = false }
 local Trigger = { seenAt = nil, delay = 0, firedAt = 0 }
 local Notify = { lastText = nil, lastAt = 0, order = 0 }
 local Hud = {}
@@ -71,6 +72,7 @@ local DEFAULTS = {
 	prediction = 0,
 	legit = true,
 	visibleOnly = true,
+	competitive = true,
 	strength = 55,
 	trigger = false,
 	triggerKey = "T",
@@ -253,6 +255,7 @@ function Camera.ramp(player, now)
 		Camera.lockedSince = now
 		Camera.lastDir = nil
 		Camera.losAt = 0
+		Camera.lastAngle = nil
 		Camera.rampTime = 0.05 + math.random() * 0.06
 	end
 
@@ -280,13 +283,17 @@ function Camera.step(dt, point, part, player, now)
 		return
 	end
 
+	-- Competitive style works like the aim assist in competitive shooters, not a faster pull. Rotational assist carries the
+	-- crosshair along with the target's own motion, and a sticky zone around the target adds friction only when the
+	-- player moves off it, so tracking feels glued and flicking onto a target stays free.
+	local competitive = Settings.competitive
 	local seed = Camera.seed
 	local size = part.Size
 	point += Vector3.new(
 		math.noise(now * 1.3, seed, 0) * size.X,
 		math.noise(now * 1.1, seed, 7) * size.Y,
 		math.noise(now * 0.9, seed, 13) * size.Z
-	) * 0.12
+	) * (competitive and 0.03 or 0.12)
 
 	-- Follow the target's own sideways motion first, so a moving target stays under the crosshair and the pull below
 	-- only has to fix the player's error.
@@ -311,7 +318,7 @@ function Camera.step(dt, point, part, player, now)
 		local axis = Camera.lastDir:Cross(dir)
 		if axis.Magnitude > 1e-5 then
 			local moved = math.min(math.asin(math.clamp(axis.Magnitude, 0, 1)), math.rad(8))
-			local follow = 0.85 * (Settings.strength / 100) ^ 0.8 * ramp
+			local follow = (competitive and 1 or 0.85) * (Settings.strength / 100) ^ (competitive and 0.6 or 0.8) * ramp
 			local rotation = CFrame.fromAxisAngle(axis.Unit, moved * follow)
 			camera.CFrame = CFrame.new(position) * rotation * (camera.CFrame - position)
 		end
@@ -321,6 +328,9 @@ function Camera.step(dt, point, part, player, now)
 
 	local goal = CFrame.lookAt(camera.CFrame.Position, point)
 	local angle = math.acos(math.clamp(camera.CFrame.LookVector:Dot(goal.LookVector), -1, 1))
+	local movedAway = Camera.lastAngle ~= nil and angle > Camera.lastAngle + 1e-4
+	local movedOn = Camera.lastAngle ~= nil and angle < Camera.lastAngle - 1e-4
+	Camera.lastAngle = angle
 	if angle < 1e-4 then
 		return
 	end
@@ -345,8 +355,24 @@ function Camera.step(dt, point, part, player, now)
 	alpha = alpha * ramp
 	alpha = alpha * math.clamp(angle / math.rad(0.6), 0.75, 1)
 
-	-- The further the player drags away from the lock, the harder it holds them, up to four times the pull.
-	alpha = alpha * (1 + 3 * math.clamp(angle / math.rad(25), 0, 1))
+	-- The player's own aim comes first. A fast, deliberate mouse movement makes the assist back off, and while the player
+	-- is already closing on the target the assist only finishes the job, so it never fights or overshoots their input.
+	local override = math.clamp((Input.speed - 25) / 60, 0, 1)
+	if moving and movedOn then
+		alpha = alpha * 0.5
+	end
+
+	-- The further the player drags away from the lock, the harder it holds them, up to four times the pull, less when
+	-- they are plainly steering away on purpose.
+	alpha = alpha * (1 + 3 * math.clamp(angle / math.rad(25), 0, 1) * (1 - override))
+	if moving then
+		alpha = alpha * (1 - 0.6 * override)
+	end
+
+	-- Sticky zone: inside a few degrees of the target, moving off it meets friction, and moving onto it does not.
+	if competitive and movedAway then
+		alpha = alpha * (1 + 2.5 * math.clamp(1 - angle / math.rad(4), 0, 1))
+	end
 
 	-- No turn faster than a quick human flick.
 	local maxStep = math.rad(500 + 900 * strength) * dt
@@ -445,7 +471,7 @@ function Targeting.evaluate(player, origin, camera, keep)
 		return nil
 	end
 
-	if Settings.wallCheck and not Targeting.visible(camera, part, character) then
+	if Settings.wallCheck and not keep and not Targeting.visible(camera, part, character) then
 		return nil
 	end
 
@@ -490,36 +516,64 @@ function Targeting.scan(origin, camera)
 	return best
 end
 
----Keep the lock while the target stays eligible, find one when there is none, and move to a clearly better one when
----switching to a closer target is on.
+---The lock is picked once, at the moment the key goes down, from whoever is inside the FOV then. After that the FOV
+---plays no part: the lock stays on that player until the key is released or they die. Looking at someone later does
+---not lock them.
 ---@param now number
 ---@param origin Vector2
 ---@param camera Camera
 ---@return table?
 function Targeting.update(now, origin, camera)
-	local locked = Targeting.lock and Targeting.evaluate(Targeting.lock, origin, camera, true)
-	if locked and (not Settings.switchCloser or locked.screenDistance > Settings.fov) then
-		return locked
+	local lock = Targeting.lock
+	if not lock then
+		if not Input.pending then
+			return nil
+		end
+
+		Input.pending = false
+		local best = Targeting.scan(origin, camera)
+		Targeting.lock = best and best.player or nil
+		if not best then
+			Notify.show("No target in FOV")
+		end
+
+		return best
 	end
 
-	if now - Targeting.scannedAt < SCAN_INTERVAL then
-		Targeting.lock = locked and locked.player or nil
+	local locked = Targeting.evaluate(lock, origin, camera, true)
+	if not locked then
+		-- A target that is still alive but briefly not eligible, like a respawning character, keeps the lock for a moment.
+		local humanoid = lock.Character and lock.Character:FindFirstChildOfClass("Humanoid")
+		if humanoid and humanoid.Health > 0 then
+			Targeting.lostAt = Targeting.lostAt or now
+			if now - Targeting.lostAt < LOCK_GRACE then
+				return nil
+			end
+		end
+
+		Targeting.release()
+		return nil
+	end
+
+	Targeting.lostAt = nil
+	if not Settings.switchCloser or locked.screenDistance > Settings.fov or now - Targeting.scannedAt < SCAN_INTERVAL then
 		return locked
 	end
 
 	Targeting.scannedAt = now
 	local best = Targeting.scan(origin, camera)
-	if best and (not locked or (best.player ~= locked.player and Targeting.score(best) < Targeting.score(locked) * SWITCH_MARGIN)) then
-		locked = best
+	if best and best.player ~= locked.player and Targeting.score(best) < Targeting.score(locked) * SWITCH_MARGIN then
+		Targeting.lock = best.player
+		return best
 	end
 
-	Targeting.lock = locked and locked.player or nil
 	return locked
 end
 
 ---Drop the lock.
 function Targeting.release()
 	Targeting.lock = nil
+	Targeting.lostAt = nil
 end
 
 -- Input.
@@ -556,9 +610,11 @@ function Input.began(input, processed)
 	if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode.Name == Settings.key then
 		if Settings.mode == "Toggle" then
 			Input.active = not Input.active
+			Input.pending = Input.active
 			Notify.show(Input.active and "Aim assist on" or "Aim assist off")
 		else
 			Input.active = true
+			Input.pending = true
 		end
 	end
 
@@ -592,6 +648,7 @@ function Input.ended(input)
 
 	if Settings.mode == "Hold" and input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode.Name == Settings.key then
 		Input.active = false
+		Input.pending = false
 	end
 
 	if Settings.triggerMode == "Hold" and input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode.Name == Settings.triggerKey then
@@ -1157,6 +1214,7 @@ function Gui.build()
 	Gui.slider(aiming, "Prediction", "prediction", " ms")
 	Gui.toggle(aiming, "Legit mode", "legit")
 	Gui.toggle(aiming, "Only assist when visible", "visibleOnly")
+	Gui.toggle(aiming, "Competitive style", "competitive")
 	Gui.slider(aiming, "Assist accuracy", "strength", "%")
 	Gui.dropdown(aiming, "Target part", "part")
 
@@ -1256,8 +1314,10 @@ function Gui.build()
 
 		if Settings.mode == "Toggle" then
 			Input.active = not Input.active
+			Input.pending = Input.active
 		else
 			Input.active = true
+			Input.pending = true
 		end
 	end))
 
