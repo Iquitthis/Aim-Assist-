@@ -33,7 +33,7 @@ local Maid = {}
 Maid.__index = Maid
 local Config = {}
 local Fov = {}
-local Camera = { seed = math.random() * 100, lastPlayer = nil, lockedSince = 0, rampTime = 0.15 }
+local Camera = { seed = math.random() * 100, lastPlayer = nil, lockedSince = 0, rampTime = 0.15, losAt = 0, los = true }
 local Targeting = { lock = nil, scannedAt = 0 }
 local Input = { active = false, down = false, movedAt = 0, speed = 0, trigger = false }
 local Trigger = { seenAt = nil, delay = 0, firedAt = 0 }
@@ -70,6 +70,7 @@ local DEFAULTS = {
 	smoothness = 60,
 	prediction = 0,
 	legit = true,
+	visibleOnly = true,
 	strength = 55,
 	trigger = false,
 	triggerKey = "T",
@@ -250,6 +251,8 @@ function Camera.ramp(player, now)
 	if player ~= Camera.lastPlayer then
 		Camera.lastPlayer = player
 		Camera.lockedSince = now
+		Camera.lastDir = nil
+		Camera.losAt = 0
 		Camera.rampTime = 0.05 + math.random() * 0.06
 	end
 
@@ -285,15 +288,46 @@ function Camera.step(dt, point, part, player, now)
 		math.noise(now * 0.9, seed, 13) * size.Z
 	) * 0.12
 
+	-- Follow the target's own sideways motion first, so a moving target stays under the crosshair and the pull below
+	-- only has to fix the player's error.
+	local ramp = Camera.ramp(player, now)
+
+	-- Legit players do not turn toward someone they cannot see, so the pull waits until there is a clear line.
+	if Settings.visibleOnly then
+		if now - Camera.losAt > 0.1 then
+			Camera.losAt = now
+			Camera.los = Targeting.visible(camera, part, player.Character)
+		end
+
+		if not Camera.los then
+			Camera.lastDir = nil
+			return
+		end
+	end
+
+	local position = camera.CFrame.Position
+	local dir = (point - position).Unit
+	if Camera.lastDir then
+		local axis = Camera.lastDir:Cross(dir)
+		if axis.Magnitude > 1e-5 then
+			local moved = math.min(math.asin(math.clamp(axis.Magnitude, 0, 1)), math.rad(8))
+			local follow = 0.85 * (Settings.strength / 100) ^ 0.8 * ramp
+			local rotation = CFrame.fromAxisAngle(axis.Unit, moved * follow)
+			camera.CFrame = CFrame.new(position) * rotation * (camera.CFrame - position)
+		end
+	end
+
+	Camera.lastDir = dir
+
 	local goal = CFrame.lookAt(camera.CFrame.Position, point)
 	local angle = math.acos(math.clamp(camera.CFrame.LookVector:Dot(goal.LookVector), -1, 1))
 	if angle < 1e-4 then
 		return
 	end
 
-	-- The assist works while the player moves, and keeps following once they are close to the target.
+	-- The assist works while the player moves, and keeps following the lock when they stop, wherever it is.
 	local moving = now - Input.movedAt < 0.3
-	local tracking = angle < math.rad(3)
+	local tracking = true
 	if not moving and not tracking then
 		return
 	end
@@ -308,8 +342,11 @@ function Camera.step(dt, point, part, player, now)
 	end
 
 	-- Ease in on a new lock and ease out only right at the target, so it stays on it.
-	alpha = alpha * Camera.ramp(player, now)
+	alpha = alpha * ramp
 	alpha = alpha * math.clamp(angle / math.rad(0.6), 0.75, 1)
+
+	-- The further the player drags away from the lock, the harder it holds them, up to four times the pull.
+	alpha = alpha * (1 + 3 * math.clamp(angle / math.rad(25), 0, 1))
 
 	-- No turn faster than a quick human flick.
 	local maxStep = math.rad(500 + 900 * strength) * dt
@@ -329,12 +366,20 @@ function Camera.origin()
 	return userInputService:GetMouseLocation()
 end
 
----A point on the target, led by its velocity over half the ping plus the prediction slider.
+---A point on the target, led by its smoothed velocity over half the ping plus the prediction slider. The vertical lead
+---is halved so a jumping target is not overshot.
 ---@param part BasePart
 ---@return Vector3
 function Camera.predict(part)
+	local velocity = part.AssemblyLinearVelocity
+	if Camera.velPart ~= part then
+		Camera.velPart = part
+		Camera.velocity = velocity
+	end
+
+	Camera.velocity = Camera.velocity:Lerp(velocity, 0.3)
 	local lead = pingHalf + Settings.prediction / 1000
-	return part.Position + part.AssemblyLinearVelocity * lead
+	return part.Position + Vector3.new(Camera.velocity.X, Camera.velocity.Y * 0.5, Camera.velocity.Z) * lead
 end
 
 -- Targeting.
@@ -453,7 +498,7 @@ end
 ---@return table?
 function Targeting.update(now, origin, camera)
 	local locked = Targeting.lock and Targeting.evaluate(Targeting.lock, origin, camera, true)
-	if locked and not Settings.switchCloser then
+	if locked and (not Settings.switchCloser or locked.screenDistance > Settings.fov) then
 		return locked
 	end
 
@@ -653,7 +698,7 @@ end
 ---@return Frame
 function Gui.card(page, title)
 	local body = create("Frame", {
-		Size = UDim2.new(1, 0, 0, 0),
+		Size = UDim2.new(0.5, -5, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y,
 		BackgroundColor3 = COLORS.card,
 		BorderSizePixel = 0,
@@ -983,6 +1028,17 @@ function Gui.actions(body, actions)
 	end
 end
 
+---Show one tab's page and light up its button.
+---@param name string
+function Gui.setTab(name)
+	for tabName, entry in pairs(Gui.tabs) do
+		local active = tabName == name
+		entry.page.Visible = active
+		entry.tab.BackgroundColor3 = active and COLORS.accent or COLORS.field
+		entry.tab.TextColor3 = active and COLORS.bg or COLORS.text
+	end
+end
+
 ---Show or hide the window.
 ---@param open boolean
 function Gui.setOpen(open)
@@ -999,7 +1055,7 @@ function Gui.build()
 	Gui.window = create("Frame", {
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(330, 440),
+		Size = UDim2.fromOffset(780, 430),
 		BackgroundColor3 = COLORS.bg,
 		BorderSizePixel = 0,
 		Active = true,
@@ -1039,33 +1095,72 @@ function Gui.build()
 		end
 	end))
 
-	local page = create("ScrollingFrame", {
-		Position = UDim2.fromOffset(0, 40),
-		Size = UDim2.new(1, 0, 1, -40),
-		BackgroundTransparency = 1,
-		BorderSizePixel = 0,
-		ScrollBarThickness = 2,
-		ScrollBarImageColor3 = COLORS.dim,
-		CanvasSize = UDim2.new(),
-		AutomaticCanvasSize = Enum.AutomaticSize.Y,
-	}, Gui.window)
-	create("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12), PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 12) }, page)
-	create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 10) }, page)
+	-- Tabs run along the top, and each page lays its cards out side by side.
+	local tabBar = create("Frame", { Position = UDim2.fromOffset(0, 40), Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1 }, Gui.window)
+	create("UIPadding", { PaddingLeft = UDim.new(0, 12) }, tabBar)
+	create("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal,
+		VerticalAlignment = Enum.VerticalAlignment.Center,
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		Padding = UDim.new(0, 6),
+	}, tabBar)
 
-	local control = Gui.card(page, "Control")
+	Gui.tabs = {}
+	local function newPage(name, order)
+		local page = create("ScrollingFrame", {
+			Position = UDim2.fromOffset(0, 74),
+			Size = UDim2.new(1, 0, 1, -74),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ScrollBarThickness = 2,
+			ScrollBarImageColor3 = COLORS.dim,
+			CanvasSize = UDim2.new(),
+			AutomaticCanvasSize = Enum.AutomaticSize.Y,
+			ScrollingDirection = Enum.ScrollingDirection.Y,
+			Visible = false,
+		}, Gui.window)
+		create("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12), PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 12) }, page)
+		create("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 10) }, page)
+
+		local tab = create("TextButton", {
+			Size = UDim2.fromOffset(84, 24),
+			BackgroundColor3 = COLORS.field,
+			BorderSizePixel = 0,
+			Text = name,
+			TextColor3 = COLORS.text,
+			Font = Enum.Font.GothamBold,
+			TextSize = 12,
+			AutoButtonColor = false,
+			LayoutOrder = order,
+		}, tabBar)
+		corner(tab, 6)
+		lycorisMaid:add(tab.MouseButton1Click:Connect(function()
+			Gui.setTab(name)
+		end))
+
+		Gui.tabs[name] = { page = page, tab = tab }
+		return page
+	end
+
+	local aimPage = newPage("Aim", 1)
+	local targetPage = newPage("Target", 2)
+	local miscPage = newPage("Misc", 3)
+
+	local control = Gui.card(aimPage, "Control")
 	Gui.toggle(control, "Aim assist", "enabled")
 	Gui.keybind(control, "Activation key", "key")
 	Gui.dropdown(control, "Mode", "mode")
 	Gui.toggle(control, "Touch button", "touchButton")
 
-	local aiming = Gui.card(page, "Aiming")
+	local aiming = Gui.card(aimPage, "Aiming")
 	Gui.slider(aiming, "Smoothness", "smoothness", "%")
 	Gui.slider(aiming, "Prediction", "prediction", " ms")
 	Gui.toggle(aiming, "Legit mode", "legit")
+	Gui.toggle(aiming, "Only assist when visible", "visibleOnly")
 	Gui.slider(aiming, "Assist accuracy", "strength", "%")
 	Gui.dropdown(aiming, "Target part", "part")
 
-	local targeting = Gui.card(page, "Targeting")
+	local targeting = Gui.card(targetPage, "Targeting")
 	Gui.slider(targeting, "FOV radius", "fov", " px")
 	Gui.toggle(targeting, "Show FOV circle", "showFov")
 	Gui.dropdown(targeting, "Priority", "priority")
@@ -1073,7 +1168,7 @@ function Gui.build()
 	Gui.toggle(targeting, "Wall check", "wallCheck")
 	Gui.toggle(targeting, "Switch to closer target", "switchCloser")
 
-	local triggerCard = Gui.card(page, "Triggerbot")
+	local triggerCard = Gui.card(targetPage, "Triggerbot")
 	Gui.toggle(triggerCard, "Triggerbot", "trigger")
 	Gui.keybind(triggerCard, "Trigger key", "triggerKey")
 	Gui.dropdown(triggerCard, "Mode", "triggerMode")
@@ -1097,13 +1192,13 @@ function Gui.build()
 	})
 	Gui.keybind(triggerCard, "Knife throw key", "knifeKey")
 
-	local misc = Gui.card(page, "Misc")
+	local misc = Gui.card(miscPage, "Misc")
 	Gui.toggle(misc, "Debug HUD", "hud")
 	Gui.toggle(misc, "Notifications", "toasts")
 	Gui.toggle(misc, "Auto-load game profile", "autoProfile")
 	label(row(misc, 24), { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -28, 1, 0), Text = "Menu: RightShift   Panic detach: End", TextColor3 = COLORS.dim, TextSize = 11 })
 
-	local profiles = Gui.card(page, "Profiles")
+	local profiles = Gui.card(miscPage, "Profiles")
 	Gui.textbox(profiles, "Profile name")
 	Gui.actions(profiles, {
 		{ "Save", function()
@@ -1171,6 +1266,8 @@ function Gui.build()
 			Input.active = false
 		end
 	end))
+
+	Gui.setTab("Aim")
 
 	-- Toasts stack in the bottom right corner.
 	Gui.toasts = create("Frame", {
