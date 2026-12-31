@@ -22,7 +22,8 @@ local SCAN_INTERVAL = 1 / 30
 local SWITCH_MARGIN = 0.7
 local PING_INTERVAL = 1
 local FIRE_COOLDOWN = 0.09
-local LOCK_GRACE = 0.75
+local FLICK_SPEED = 45
+local FLICK_LEAVE = math.rad(30)
 local PANIC_KEY = Enum.KeyCode.End
 local PROFILE_FOLDER = "AimAssistProfiles"
 local TOGGLE_GUI_KEY = Enum.KeyCode.RightShift
@@ -34,7 +35,7 @@ local Maid = {}
 Maid.__index = Maid
 local Config = {}
 local Fov = {}
-local Camera = { seed = math.random() * 100, lastPlayer = nil, lockedSince = 0, rampTime = 0.15, losAt = 0, los = true }
+local Camera = { seed = math.random() * 100, lastPlayer = nil, lockedSince = 0, rampTime = 0.15, losAt = 0, los = true, flicking = false, flickAt = 0 }
 local Targeting = { lock = nil, scannedAt = 0 }
 local Input = { active = false, down = false, movedAt = 0, speed = 0, trigger = false, pending = false }
 local Trigger = { seenAt = nil, delay = 0, firedAt = 0 }
@@ -70,10 +71,21 @@ local DEFAULTS = {
 	showFov = true,
 	smoothness = 60,
 	prediction = 0,
-	legit = true,
-	visibleOnly = true,
-	competitive = true,
+	bufferTime = 200,
+	releaseBuffer = 100,
+	lockGrace = 750,
+	flickHold = 300,
+	magnet = 30,
+	flickLand = 40,
+	closeSoft = 30,
+	aimMode = "Legit",
+	moveOnly = false,
 	strength = 55,
+	lockTime = 100,
+	stickiness = 40,
+	drift = 48,
+	backoff = 60,
+	vertical = 100,
 	trigger = false,
 	triggerKey = "T",
 	triggerMode = "Hold",
@@ -96,12 +108,25 @@ local RANGES = {
 	fov = { 20, 500 },
 	smoothness = { 0, 95 },
 	prediction = { 0, 300 },
+	bufferTime = { 0, 500 },
+	releaseBuffer = { 0, 400 },
+	lockGrace = { 0, 2000 },
+	flickHold = { 100, 600 },
+	flickLand = { 0, 100 },
+	closeSoft = { 0, 100 },
+	magnet = { 0, 100 },
 	strength = { 0, 100 },
+	lockTime = { 20, 400 },
+	stickiness = { 0, 100 },
+	drift = { 0, 100 },
+	backoff = { 0, 100 },
+	vertical = { 0, 100 },
 	triggerDelay = { 0, 300 },
 }
 
 local OPTIONS = {
 	mode = { "Hold", "Toggle" },
+	aimMode = { "Legit", "Standard" },
 	triggerMode = { "Hold", "Toggle", "Always" },
 	triggerFilter = { "Everyone", "Whitelist", "MM2 auto" },
 	part = { "Head", "Torso", "HumanoidRootPart" },
@@ -244,8 +269,8 @@ end
 
 -- Camera.
 
----How far into its ease-in a lock is, 0 to 1. Each fresh lock takes a slightly different time to build up, like a
----person finding the target.
+---How far into its ease-in a lock is, 0 to 1. Each fresh lock takes a slightly different time to build up, around the
+---lock-on time, like a person finding the target.
 ---@param player Player
 ---@param now number
 ---@return number
@@ -256,16 +281,32 @@ function Camera.ramp(player, now)
 		Camera.lastDir = nil
 		Camera.losAt = 0
 		Camera.lastAngle = nil
-		Camera.rampTime = 0.05 + math.random() * 0.06
+		Camera.rampTime = Settings.lockTime / 1000 * (0.6 + math.random() * 0.8)
 	end
 
 	return math.clamp((now - Camera.lockedSince) / Camera.rampTime, 0, 1)
 end
 
+---Pull a turn's vertical part back toward the camera's own pitch, so the crosshair is corrected sideways first, the way a
+---hand tracks. Only the pitch of the goal changes.
+---@param current CFrame
+---@param goal CFrame
+---@param factor number 0 keeps the pitch, 1 leaves the goal as it is.
+---@return CFrame
+function Camera.dampVertical(current, goal, factor)
+	local currentLook, goalLook = current.LookVector, goal.LookVector
+	local currentPitch, goalPitch = math.asin(math.clamp(currentLook.Y, -1, 1)), math.asin(math.clamp(goalLook.Y, -1, 1))
+	local yaw = math.atan2(-goalLook.X, -goalLook.Z)
+	return CFrame.new(current.Position) * CFrame.fromOrientation(currentPitch + (goalPitch - currentPitch) * factor, yaw, 0)
+end
+
 ---Turn the camera toward a point. The position is never moved, only the rotation, and the step is frame rate independent.
----With legit mode on this is a strong but human-shaped assist: it bends the player's own movement toward the target
----and keeps them on it while tracking, the aim point drifts a hair inside the part instead of sitting on one exact spot, the
----pull builds up briefly on each new lock, eases out right at the target, and the turn speed is capped so it never snaps.
+---Standard mode is a plain smooth pull. Legit mode is an assist shaped like a person's own aim: it carries the crosshair
+---along with the target's motion, builds up over the lock-on time on each new lock, pulls harder the further the player
+---drags off the target and holds them with a sticky zone right on it, backs off when the player aims deliberately, lets
+---the aim point drift inside the part, corrects sideways more than up and down, and never turns faster than a quick flick.
+---A flick of the player's own switches the assist off for a moment, then it either moves the lock to whoever the player
+---flicked onto or eases back in, so it never drags them back against their own movement.
 ---@param dt number
 ---@param point Vector3
 ---@param part BasePart
@@ -277,30 +318,29 @@ function Camera.step(dt, point, part, player, now)
 		return
 	end
 
-	if not Settings.legit then
+	if Settings.aimMode == "Standard" then
 		local alpha = 1 - (Settings.smoothness / 100) ^ (dt * 60)
 		camera.CFrame = camera.CFrame:Lerp(CFrame.lookAt(camera.CFrame.Position, point), math.clamp(alpha, 0, 1))
 		return
 	end
 
-	-- Competitive style works like the aim assist in competitive shooters, not a faster pull. Rotational assist carries the
-	-- crosshair along with the target's own motion, and a sticky zone around the target adds friction only when the
-	-- player moves off it, so tracking feels glued and flicking onto a target stays free.
-	local competitive = Settings.competitive
+	-- The aim point wanders a little inside the part instead of sitting on one exact spot.
 	local seed = Camera.seed
 	local size = part.Size
-	point += Vector3.new(
+	point = point + Vector3.new(
 		math.noise(now * 1.3, seed, 0) * size.X,
 		math.noise(now * 1.1, seed, 7) * size.Y,
 		math.noise(now * 0.9, seed, 13) * size.Z
-	) * (competitive and 0.03 or 0.12)
+	) * (Settings.drift / 100 * 0.25)
 
-	-- Follow the target's own sideways motion first, so a moving target stays under the crosshair and the pull below
-	-- only has to fix the player's error.
 	local ramp = Camera.ramp(player, now)
 
-	-- Legit players do not turn toward someone they cannot see, so the pull waits until there is a clear line.
-	if Settings.visibleOnly then
+	-- How hard the player is steering right now. Their own aim comes first, so the assist backs off as it rises.
+	local speed = now - Input.movedAt < 0.1 and Input.speed or 0
+	local override = math.clamp(math.clamp((speed - 25) / 60, 0, 1) * Settings.backoff / 60, 0, 1)
+
+	-- Only wall check decides whether a target behind something is pulled toward, so with it off nothing is held back.
+	if Settings.wallCheck then
 		if now - Camera.losAt > 0.1 then
 			Camera.losAt = now
 			Camera.los = Targeting.visible(camera, part, player.Character)
@@ -312,13 +352,15 @@ function Camera.step(dt, point, part, player, now)
 		end
 	end
 
+	-- Follow the target's own motion first, so a moving target stays under the crosshair and the pull below only has to
+	-- fix the player's error.
 	local position = camera.CFrame.Position
 	local dir = (point - position).Unit
 	if Camera.lastDir then
 		local axis = Camera.lastDir:Cross(dir)
 		if axis.Magnitude > 1e-5 then
 			local moved = math.min(math.asin(math.clamp(axis.Magnitude, 0, 1)), math.rad(8))
-			local follow = (competitive and 1 or 0.85) * (Settings.strength / 100) ^ (competitive and 0.6 or 0.8) * ramp
+			local follow = 0.85 * (Settings.strength / 100) ^ 0.8 * ramp * (1 - override) * (Camera.flicking and 0 or 1)
 			local rotation = CFrame.fromAxisAngle(axis.Unit, moved * follow)
 			camera.CFrame = CFrame.new(position) * rotation * (camera.CFrame - position)
 		end
@@ -327,6 +369,10 @@ function Camera.step(dt, point, part, player, now)
 	Camera.lastDir = dir
 
 	local goal = CFrame.lookAt(camera.CFrame.Position, point)
+	if Settings.vertical < 100 then
+		goal = Camera.dampVertical(camera.CFrame, goal, Settings.vertical / 100)
+	end
+
 	local angle = math.acos(math.clamp(camera.CFrame.LookVector:Dot(goal.LookVector), -1, 1))
 	local movedAway = Camera.lastAngle ~= nil and angle > Camera.lastAngle + 1e-4
 	local movedOn = Camera.lastAngle ~= nil and angle < Camera.lastAngle - 1e-4
@@ -335,10 +381,37 @@ function Camera.step(dt, point, part, player, now)
 		return
 	end
 
-	-- The assist works while the player moves, and keeps following the lock when they stop, wherever it is.
+	-- A hard move away from the target is a flick. The assist lets go completely while it lasts, so nothing pulls back.
+	if speed > FLICK_SPEED and movedAway and angle > math.rad(4) and not Camera.flicking then
+		Camera.flicking = true
+		Camera.flickAt = now
+	end
+
+	if Camera.flicking then
+		if now - Camera.flickAt < Settings.flickHold / 1000 or speed > FLICK_SPEED then
+			Camera.lastDir = nil
+			return
+		end
+
+		-- The flick is over. If it ended on someone else the lock moves to them, if it went far from everyone the lock is
+		-- dropped, and otherwise the assist eases back in on the same target.
+		Camera.flicking = false
+		Camera.lastPlayer = nil
+		if angle > math.rad(6) then
+			local best = Targeting.scan(Camera.origin(), camera)
+			if best and best.player ~= player then
+				Targeting.lock = best.player
+				return
+			elseif angle > FLICK_LEAVE then
+				Targeting.release()
+				return
+			end
+		end
+	end
+
+	-- The assist keeps following the lock when the player stops, unless it is set to work only while they move.
 	local moving = now - Input.movedAt < 0.3
-	local tracking = true
-	if not moving and not tracking then
+	if Settings.moveOnly and not moving then
 		return
 	end
 
@@ -357,22 +430,36 @@ function Camera.step(dt, point, part, player, now)
 
 	-- The player's own aim comes first. A fast, deliberate mouse movement makes the assist back off, and while the player
 	-- is already closing on the target the assist only finishes the job, so it never fights or overshoots their input.
-	local override = math.clamp((Input.speed - 25) / 60, 0, 1)
-	if moving and movedOn then
+	-- A flick that is arriving on the target is helped, not held back, so it lands.
+	local arriving = movedOn and speed > FLICK_SPEED and angle < math.rad(10)
+	if moving and movedOn and not arriving then
 		alpha = alpha * 0.5
 	end
 
 	-- The further the player drags away from the lock, the harder it holds them, up to four times the pull, less when
 	-- they are plainly steering away on purpose.
 	alpha = alpha * (1 + 3 * math.clamp(angle / math.rad(25), 0, 1) * (1 - override))
-	if moving then
-		alpha = alpha * (1 - 0.6 * override)
+	if moving and not arriving then
+		alpha = alpha * (1 - 0.9 * override)
+	end
+
+	if arriving then
+		alpha = alpha * (1 + 3 * Settings.flickLand / 100 * math.clamp(1 - angle / math.rad(10), 0, 1))
 	end
 
 	-- Sticky zone: inside a few degrees of the target, moving off it meets friction, and moving onto it does not.
-	if competitive and movedAway then
-		alpha = alpha * (1 + 2.5 * math.clamp(1 - angle / math.rad(4), 0, 1))
+	if movedAway then
+		alpha = alpha * (1 + 3 * Settings.stickiness / 100 * math.clamp(1 - angle / math.rad(4), 0, 1))
 	end
+
+	-- Magnetism: close to the target and moving onto it, the pull strengthens, so a small miss is finished for you.
+	if not movedAway then
+		alpha = alpha * (1 + 2 * Settings.magnet / 100 * math.clamp(1 - angle / math.rad(3), 0, 1))
+	end
+
+	-- Right up close a target crosses the view fast, so the pull softens there instead of whipping after it.
+	local studs = (point - position).Magnitude
+	alpha = alpha * (1 - Settings.closeSoft / 100 * (1 - math.clamp(studs / 15, 0, 1)))
 
 	-- No turn faster than a quick human flick.
 	local maxStep = math.rad(500 + 900 * strength) * dt
@@ -392,20 +479,29 @@ function Camera.origin()
 	return userInputService:GetMouseLocation()
 end
 
----A point on the target, led by its smoothed velocity over half the ping plus the prediction slider. The vertical lead
----is halved so a jumping target is not overshot.
+---A point on the target, led by its smoothed velocity over half the ping and the prediction slider. A target in the air
+---also falls under gravity over that time, and a grounded one is led only sideways, so walking down a slope is not read
+---as a drop.
 ---@param part BasePart
+---@param humanoid Humanoid?
 ---@return Vector3
-function Camera.predict(part)
+function Camera.predict(part, humanoid)
 	local velocity = part.AssemblyLinearVelocity
 	if Camera.velPart ~= part then
 		Camera.velPart = part
 		Camera.velocity = velocity
 	end
 
-	Camera.velocity = Camera.velocity:Lerp(velocity, 0.3)
+	-- The smoothed velocity follows a steady target gently, but a target that turns around is picked up at once so the
+	-- lead never points the wrong way.
+	local turned = velocity:Dot(Camera.velocity) < 0
+	Camera.velocity = Camera.velocity:Lerp(velocity, turned and 0.75 or 0.3)
+	local position = part.Position
 	local lead = pingHalf + Settings.prediction / 1000
-	return part.Position + Vector3.new(Camera.velocity.X, Camera.velocity.Y * 0.5, Camera.velocity.Z) * lead
+	lead = math.min(lead, 1)
+	local airborne = humanoid ~= nil and humanoid.FloorMaterial == Enum.Material.Air
+	local vertical = airborne and (Camera.velocity.Y * lead - 0.5 * workspace.Gravity * lead * lead) or 0
+	return position + Vector3.new(Camera.velocity.X * lead, vertical, Camera.velocity.Z * lead)
 end
 
 -- Targeting.
@@ -414,11 +510,12 @@ end
 ---@param character Model
 ---@return BasePart?
 function Targeting.partOf(character)
-	if Settings.part == "Torso" then
+	local name = Settings.part
+	if name == "Torso" then
 		return character:FindFirstChild("UpperTorso") or character:FindFirstChild("Torso") or character:FindFirstChild("HumanoidRootPart")
 	end
 
-	return character:FindFirstChild(Settings.part) or character:FindFirstChild("HumanoidRootPart")
+	return character:FindFirstChild(name) or character:FindFirstChild("HumanoidRootPart")
 end
 
 ---Whether nothing solid stands between the camera and a part.
@@ -481,6 +578,7 @@ function Targeting.evaluate(player, origin, camera, keep)
 		screenDistance = screenDistance,
 		studs = (part.Position - camera.CFrame.Position).Magnitude,
 		health = humanoid.Health,
+		humanoid = humanoid,
 	}
 end
 
@@ -527,17 +625,33 @@ function Targeting.update(now, origin, camera)
 	local lock = Targeting.lock
 	if not lock then
 		if not Input.pending then
+			Targeting.bufferAt = nil
 			return nil
 		end
 
-		Input.pending = false
+		-- A press with nobody in the FOV is remembered for the buffer time and locks the moment someone steps in.
+		if now - Targeting.scannedAt < SCAN_INTERVAL then
+			return nil
+		end
+
+		Targeting.scannedAt = now
+		Targeting.bufferAt = Targeting.bufferAt or now
 		local best = Targeting.scan(origin, camera)
-		Targeting.lock = best and best.player or nil
-		if not best then
+
+		if best then
+			Input.pending = false
+			Targeting.bufferAt = nil
+			Targeting.lock = best.player
+			return best
+		end
+
+		if now - Targeting.bufferAt >= Settings.bufferTime / 1000 then
+			Input.pending = false
+			Targeting.bufferAt = nil
 			Notify.show("No target in FOV")
 		end
 
-		return best
+		return nil
 	end
 
 	local locked = Targeting.evaluate(lock, origin, camera, true)
@@ -546,7 +660,7 @@ function Targeting.update(now, origin, camera)
 		local humanoid = lock.Character and lock.Character:FindFirstChildOfClass("Humanoid")
 		if humanoid and humanoid.Health > 0 then
 			Targeting.lostAt = Targeting.lostAt or now
-			if now - Targeting.lostAt < LOCK_GRACE then
+			if now - Targeting.lostAt < Settings.lockGrace / 1000 then
 				return nil
 			end
 		end
@@ -574,6 +688,7 @@ end
 function Targeting.release()
 	Targeting.lock = nil
 	Targeting.lostAt = nil
+	Targeting.bufferAt = nil
 end
 
 -- Input.
@@ -636,7 +751,7 @@ function Input.changed(input)
 	end
 
 	Input.movedAt = os.clock()
-	Input.speed = Input.speed * 0.5 + input.Delta.Magnitude * 0.5
+	Input.speed = math.max(input.Delta.Magnitude, Input.speed * 0.75)
 end
 
 ---A key or touch ended.
@@ -752,10 +867,11 @@ end
 ---A group of rows under a heading.
 ---@param page Instance
 ---@param title string
+---@param note string? A short line under the title saying what the group is for.
 ---@return Frame
-function Gui.card(page, title)
+function Gui.card(page, title, note)
 	local body = create("Frame", {
-		Size = UDim2.new(0.5, -5, 0, 0),
+		Size = UDim2.new(1, 0, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y,
 		BackgroundColor3 = COLORS.card,
 		BorderSizePixel = 0,
@@ -765,14 +881,25 @@ function Gui.card(page, title)
 	create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, body)
 	create("UIPadding", { PaddingBottom = UDim.new(0, 8) }, body)
 
-	local header = create("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1, LayoutOrder = 0 }, body)
+	local header = create("Frame", { Size = UDim2.new(1, 0, 0, note and 52 or 34), BackgroundTransparency = 1, LayoutOrder = 0 }, body)
 	label(header, {
 		Position = UDim2.fromOffset(14, 4),
-		Size = UDim2.new(1, -28, 1, -4),
+		Size = UDim2.new(1, -28, 0, note and 20 or 30),
 		Text = title,
 		Font = Enum.Font.GothamBold,
 		TextSize = 13,
 	})
+
+	if note then
+		label(header, {
+			Position = UDim2.fromOffset(14, 26),
+			Size = UDim2.new(1, -28, 0, 16),
+			Text = note,
+			TextColor3 = COLORS.dim,
+			TextSize = 11,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		})
+	end
 
 	return body
 end
@@ -821,6 +948,47 @@ function Gui.toggle(body, title, key)
 	local hit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false }, line)
 	lycorisMaid:add(hit.MouseButton1Click:Connect(function()
 		Gui.set(key, not Settings[key])
+	end))
+end
+
+---A switch that picks one value of a setting. Switches for the same setting work as a set: turning one on turns the others
+---off, and the one that is on cannot be turned off, so a choice is always made.
+---@param body Frame
+---@param title string
+---@param key string
+---@param value string
+function Gui.modeToggle(body, title, key, value)
+	local line = row(body, 32)
+	label(line, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -72, 1, 0), Text = title })
+	local pill = create("Frame", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(34, 18),
+		BackgroundColor3 = COLORS.off,
+		BorderSizePixel = 0,
+	}, line)
+	corner(pill, 9)
+	local knob = create("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 2, 0.5, 0),
+		Size = UDim2.fromOffset(14, 14),
+		BackgroundColor3 = COLORS.text,
+		BorderSizePixel = 0,
+	}, pill)
+	corner(knob, 7)
+
+	local function refresh()
+		local on = Settings[key] == value
+		pill.BackgroundColor3 = on and COLORS.accent or COLORS.off
+		knob.Position = on and UDim2.new(1, -16, 0.5, 0) or UDim2.new(0, 2, 0.5, 0)
+	end
+
+	Gui.bindRefresh(key, refresh)
+	refresh()
+
+	local hit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false }, line)
+	lycorisMaid:add(hit.MouseButton1Click:Connect(function()
+		Gui.set(key, value)
 	end))
 end
 
@@ -1179,6 +1347,18 @@ function Gui.build()
 		create("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12), PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 12) }, page)
 		create("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 10) }, page)
 
+		local columns = {}
+		for index = 1, 2 do
+			local column = create("Frame", {
+				Size = UDim2.new(0.5, -5, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				BackgroundTransparency = 1,
+				LayoutOrder = index,
+			}, page)
+			create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 10) }, column)
+			columns[index] = column
+		end
+
 		local tab = create("TextButton", {
 			Size = UDim2.fromOffset(84, 24),
 			BackgroundColor3 = COLORS.field,
@@ -1196,44 +1376,81 @@ function Gui.build()
 		end))
 
 		Gui.tabs[name] = { page = page, tab = tab }
-		return page
+		return columns
 	end
 
 	local aimPage = newPage("Aim", 1)
 	local targetPage = newPage("Target", 2)
-	local miscPage = newPage("Misc", 3)
+	local triggerPage = newPage("Trigger", 3)
+	local miscPage = newPage("Misc", 4)
 
-	local control = Gui.card(aimPage, "Control")
+	-- Aim: how it starts, which style, and only the settings of the style that is picked.
+	local control = Gui.card(aimPage[1], "Activation", "How aim assist is turned on")
 	Gui.toggle(control, "Aim assist", "enabled")
 	Gui.keybind(control, "Activation key", "key")
-	Gui.dropdown(control, "Mode", "mode")
+	Gui.dropdown(control, "Key mode", "mode")
 	Gui.toggle(control, "Touch button", "touchButton")
 
-	local aiming = Gui.card(aimPage, "Aiming")
-	Gui.slider(aiming, "Smoothness", "smoothness", "%")
-	Gui.slider(aiming, "Prediction", "prediction", " ms")
-	Gui.toggle(aiming, "Legit mode", "legit")
-	Gui.toggle(aiming, "Only assist when visible", "visibleOnly")
-	Gui.toggle(aiming, "Competitive style", "competitive")
-	Gui.slider(aiming, "Assist accuracy", "strength", "%")
-	Gui.dropdown(aiming, "Target part", "part")
+	local style = Gui.card(aimPage[1], "Aim style", "Pick one, its settings show on the right")
+	Gui.modeToggle(style, "Legit", "aimMode", "Legit")
+	Gui.modeToggle(style, "Standard", "aimMode", "Standard")
+	Gui.dropdown(style, "Target part", "part")
+	Gui.slider(style, "Prediction", "prediction", " ms")
 
-	local targeting = Gui.card(targetPage, "Targeting")
+	local standard = Gui.card(aimPage[2], "Standard", "A plain, smooth pull onto the target")
+	Gui.slider(standard, "Smoothness", "smoothness", "%")
+
+	local feel = Gui.card(aimPage[2], "Legit: feel", "How the pull builds and where it aims")
+	Gui.slider(feel, "Assist accuracy", "strength", "%")
+	Gui.slider(feel, "Lock-on time", "lockTime", " ms")
+	Gui.slider(feel, "Aim drift", "drift", "%")
+	Gui.slider(feel, "Vertical pull", "vertical", "%")
+	Gui.slider(feel, "Close-range softening", "closeSoft", "%")
+
+	local hold = Gui.card(aimPage[2], "Legit: control", "How it acts around your own aim")
+	Gui.slider(hold, "Stickiness", "stickiness", "%")
+	Gui.slider(hold, "Magnetism", "magnet", "%")
+	Gui.slider(hold, "Flick landing", "flickLand", "%")
+	Gui.slider(hold, "Flick release time", "flickHold", " ms")
+	Gui.slider(hold, "Back off when I aim", "backoff", "%")
+	Gui.toggle(hold, "Only assist while I move", "moveOnly")
+
+	local function showMode()
+		standard.Visible = Settings.aimMode == "Standard"
+		feel.Visible = Settings.aimMode == "Legit"
+		hold.Visible = Settings.aimMode == "Legit"
+	end
+
+	Gui.bindRefresh("aimMode", showMode)
+	showMode()
+
+	-- Target: who can be locked, and what the lock does.
+	local targeting = Gui.card(targetPage[1], "Targeting", "Who can be locked")
 	Gui.slider(targeting, "FOV radius", "fov", " px")
 	Gui.toggle(targeting, "Show FOV circle", "showFov")
 	Gui.dropdown(targeting, "Priority", "priority")
 	Gui.toggle(targeting, "Team check", "teamCheck")
 	Gui.toggle(targeting, "Wall check", "wallCheck")
-	Gui.toggle(targeting, "Switch to closer target", "switchCloser")
 
-	local triggerCard = Gui.card(targetPage, "Triggerbot")
+	local lock = Gui.card(targetPage[2], "Lock", "What the lock does once it is on")
+	Gui.toggle(lock, "Switch to closer target", "switchCloser")
+
+	local buffers = Gui.card(targetPage[2], "Buffers", "Short memory for your inputs")
+	Gui.slider(buffers, "Lock buffer", "bufferTime", " ms")
+	Gui.slider(buffers, "Release buffer", "releaseBuffer", " ms")
+	Gui.slider(buffers, "Lock grace", "lockGrace", " ms")
+
+	-- Trigger: when it fires, and who it fires at.
+	local triggerCard = Gui.card(triggerPage[1], "Triggerbot", "Clicks when the crosshair is on an enemy")
 	Gui.toggle(triggerCard, "Triggerbot", "trigger")
 	Gui.keybind(triggerCard, "Trigger key", "triggerKey")
-	Gui.dropdown(triggerCard, "Mode", "triggerMode")
+	Gui.dropdown(triggerCard, "Key mode", "triggerMode")
 	Gui.slider(triggerCard, "Reaction delay", "triggerDelay", " ms")
-	Gui.dropdown(triggerCard, "Shoots", "triggerFilter")
-	Gui.input(triggerCard, "Whitelist: names separated by commas", "triggerList")
-	Gui.actions(triggerCard, {
+
+	local filter = Gui.card(triggerPage[2], "Filter", "Who it shoots")
+	Gui.dropdown(filter, "Shoots", "triggerFilter")
+	Gui.input(filter, "Whitelist: names separated by commas", "triggerList")
+	Gui.actions(filter, {
 		{ "Add locked", function()
 			local target = Targeting.lock
 			if not target then
@@ -1248,15 +1465,15 @@ function Gui.build()
 			Gui.set("triggerList", "")
 		end },
 	})
-	Gui.keybind(triggerCard, "Knife throw key", "knifeKey")
+	Gui.keybind(filter, "Knife throw key", "knifeKey")
 
-	local misc = Gui.card(miscPage, "Misc")
+	local misc = Gui.card(miscPage[1], "General", "Display and safety")
 	Gui.toggle(misc, "Debug HUD", "hud")
 	Gui.toggle(misc, "Notifications", "toasts")
 	Gui.toggle(misc, "Auto-load game profile", "autoProfile")
 	label(row(misc, 24), { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -28, 1, 0), Text = "Menu: RightShift   Panic detach: End", TextColor3 = COLORS.dim, TextSize = 11 })
 
-	local profiles = Gui.card(miscPage, "Profiles")
+	local profiles = Gui.card(miscPage[2], "Profiles", "Save and load all settings")
 	Gui.textbox(profiles, "Profile name")
 	Gui.actions(profiles, {
 		{ "Save", function()
@@ -1572,7 +1789,7 @@ function Hud.update(info)
 		"Target: %s  |  Ping: %d ms  |  Assist: %s %d%%  |  Trigger: %s",
 		target,
 		pingHalf * 2000,
-		Settings.legit and "legit" or "full",
+		Settings.aimMode == "Legit" and "legit" or "standard",
 		Settings.strength,
 		Trigger.isActive() and "on" or "off"
 	)
@@ -1692,8 +1909,19 @@ local function onRenderStep(dt)
 	Fov.update(origin)
 	Trigger.update(now, origin, camera)
 
+	-- The assist carries on for the release buffer after the key goes up, so a flick is finished instead of cut off.
+	local active = Input.isActive()
+	if active then
+		Input.releasedAt = nil
+	elseif Input.wasActive then
+		Input.releasedAt = now
+	end
+
+	Input.wasActive = active
+	local following = active or (Settings.enabled and Targeting.lock and Input.releasedAt and now - Input.releasedAt < Settings.releaseBuffer / 1000)
+
 	local info
-	if Input.isActive() then
+	if following then
 		info = Targeting.update(now, origin, camera)
 	else
 		Targeting.release()
@@ -1712,7 +1940,7 @@ local function onRenderStep(dt)
 		Notify.show("Locked: " .. info.player.Name)
 	end
 
-	Camera.step(dt, Camera.predict(info.part), info.part, info.player, now)
+	Camera.step(dt, Camera.predict(info.part, info.humanoid), info.part, info.player, now)
 end
 
 ---Stop everything and clean up.
